@@ -28,23 +28,17 @@ class Net(nn.Module):
         print("got here3")
         self.fcs.append(nn.Linear(10*64*48,7*64*48))
         print("got here4")
-        self.fcs.append(nn.Linear(7*64*48,5*64*48))
-        self.fcs.append(nn.Linear(5*64*48,3*64*48))
+        self.fcs.append(nn.Linear(7*64*48,4*64*48))
         print("got here5")
-        self.fcs.append(nn.Linear(3*64*48,2*64*48))
+        self.fcs.append(nn.Linear(4*64*48,2*64*48))
         self.fcs.append(nn.Linear(2*64*48,64*48))
         print("finished")    
     def forward(self,x):
         x=nn.functional.relu(self.conv1(x))
-        print(x.shape)
         x=self.pool(nn.functional.relu(self.conv2(x)))
-        print(x.shape)
         x=self.pool(nn.functional.relu(self.conv3(x)))
-        print(x.shape)
         x=self.pool(nn.functional.relu(self.conv4(x)))
-        print(x.shape)
         x=self.pool(nn.functional.relu(self.conv5(x)))
-        print(x.shape)
         x=x.view(-1,16*48*64)
         for fc in self.fcs[:-1]:
             x=nn.functional.relu(fc(x))
@@ -63,25 +57,28 @@ for epoch in range(2):
     for i in filenames[0]:
         i="./data"+i[1:]
         image = cv2.imread(i)
-
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         transform = transforms.Compose([transforms.ToTensor()])
         inputs = transform(image)
         j=i[:-4]+"_depth.npy"
-        labels=np.load(j)
+        depths=np.load(j)
+        labelsnp=depths.reshape((depths.shape[0]//16,2,depths.shape[1]//16,-1)).mean(axis=3).mean(1)
+        labels=torch.from_numpy(labelsnp.reshape(1,-1))
         optimizer.zero_grad()
 
         outputs = net(inputs)
+        print(labels.shape)
         loss = criterion(outputs, labels)
+        print(loss)
         loss.backward()
+        print('got here in training2')
         optimizer.step()
-
+        print('got here in training3')
         running_loss += loss.item()
-        if i % 2000 == 1999:
+        if i % 10 == 9:
+
             print('[%d, %5d] loss: %.3f' %
-                  (epoch + 1, i + 1, running_loss / 2000))
+                  (epoch + 1, i + 1, running_loss / 10))
             running_loss = 0.0
 
 print('Finished Training')
-
-new=hold.reshape((hold.shape[0]//16,2,hold.shape[1]//16,-1)).mean(axis=3).mean(1)
