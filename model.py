@@ -12,7 +12,9 @@ import torchvision.transforms as transforms
 
 import random
 import cv2
-
+device=torch.device("mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu")
+print("device:")
+print(device)
 class Net(nn.Module):
     def __init__(self):
         super(Net,self).__init__()
@@ -30,33 +32,37 @@ class Net(nn.Module):
         self.bn5 = nn.BatchNorm2d(128)
         self.conv6=nn.Conv2d(128,128,5,padding=2)
         self.bn6 = nn.BatchNorm2d(128)
+        self.fusion=nn.Conv2d(448,128,kernel_size=3,padding=1)
+        self.bn_fusion=nn.BatchNorm2d(128)
         self.output=nn.Conv2d(128,1,kernel_size=1)
     def forward(self,x):
         x=nn.functional.leaky_relu(self.bn1(self.conv1(x)),negative_slope=0.01)
-        x=nn.functional.leaky_relu(self.bn2(self.conv2(x)),negative_slope=0.01)
-        x=self.pool(nn.functional.leaky_relu(self.bn3(self.conv3(x)),negative_slope=0.01))
-        x=self.pool(nn.functional.leaky_relu(self.bn4(self.conv4(x)),negative_slope=0.01))
-        x=self.pool(nn.functional.leaky_relu(self.bn5(self.conv5(x)),negative_slope=0.01))
-        x=self.pool(nn.functional.leaky_relu(self.bn6(self.conv6(x)),negative_slope=0.01))
+        x=self.pool(nn.functional.leaky_relu(self.bn2(self.conv2(x)),negative_slope=0.01))
+        x3=nn.functional.leaky_relu(self.bn3(self.conv3(x)),negative_slope=0.01)
+        x4=self.pool(nn.functional.leaky_relu(self.bn4(self.conv4(x3)),negative_slope=0.01))
+        x5=self.pool(nn.functional.leaky_relu(self.bn5(self.conv5(x4)),negative_slope=0.01))
+        x6=self.pool(nn.functional.leaky_relu(self.bn6(self.conv6(x5)),negative_slope=0.01))
+        size=x6.shape[-2:]
+        skip3=nn.functional.adaptive_avg_pool2d(x3,size)
+        skip4=nn.functional.adaptive_avg_pool2d(x4,size)
+        skip5=nn.functional.adaptive_avg_pool2d(x5,size)
+        x=torch.cat([skip3,skip4,skip5,x6],dim=1)
+        x=nn.functional.leaky_relu(self.bn_fusion(self.fusion(x)))
         x=self.output(x)
-        return x.reshape(-1,64*48)
+        return x.reshape(x.shape[0],-1)
 def depth_loss(pred, target):
-    pred = pred.reshape(-1, 48, 64)
-    target = target.reshape(-1, 48, 64)
+    pred_mean = pred.mean(dim=-1, keepdim=True)
+    target_mean = target.mean(dim=-1, keepdim=True)
 
-    mse = nn.functional.mse_loss(pred, target)
+    mean_loss = ((pred_mean - target_mean)**2).mean()
 
-    pred_dx = pred[:, :, 1:] - pred[:, :, :-1]
-    pred_dy = pred[:, 1:, :] - pred[:, :-1, :]
+    pred_centered = pred - pred_mean
+    target_centered = target - target_mean
 
-    target_dx = target[:, :, 1:] - target[:, :, :-1]
-    target_dy = target[:, 1:, :] - target[:, :-1, :]
+    spatial_loss = ((pred_centered - target_centered)**2).mean()
 
-    gradient_loss = (nn.functional.mse_loss(pred_dx, target_dx)
-        + nn.functional.mse_loss(pred_dy, target_dy))
-
-    return mse + gradient_loss
-net=Net()
+    return mean_loss + 10 * spatial_loss
+net=Net().to(device)
 print("network initialized")
 criterion=depth_loss
 optimizer=optim.SGD(net.parameters(),lr=0.001,momentum=0.9)
@@ -86,16 +92,18 @@ for epoch in range(2):
         depths=np.load(j)
         labelsnp=depths.reshape(depths.shape[0]//16,16,depths.shape[1]//16,16).mean(axis=(1,3))
         labels=torch.from_numpy(labelsnp.reshape(1,-1))
+        inputs=inputs.to(device)
+        labels=labels.float().to(device)
         optimizer.zero_grad()
         outputs = net(inputs.unsqueeze(0))
         loss = criterion(outputs, labels)
         loss.backward()
         optimizer.step()
         running_loss += loss.item()
-        if k % 50 == 49:
+        if k % 100 == 99:
 
             print('[%d, %5d] loss: %.3f' %
-                  (epoch + 1, k + 1, running_loss / 50))
+                  (epoch + 1, k + 1, running_loss / 100))
             running_loss = 0.0
             torch.save(net.state_dict(), "sludge.pt")
         k+=1
