@@ -6,7 +6,7 @@ from PIL import Image
 import cv2
 import os
 
-model_path = "seconddraftpartial.pt"
+model_path = "e1thirddraft.pt"
 image_path = "data/val/indoors/scene_00019/scan_00183/00019_00183_indoors_000_010.png"
 output_path = "comparison.png"
 
@@ -28,16 +28,24 @@ class Net(nn.Module):
         self.bn5 = nn.BatchNorm2d(128)
         self.conv6=nn.Conv2d(128,128,5,padding=2)
         self.bn6 = nn.BatchNorm2d(128)
+        self.fusion=nn.Conv2d(448,128,kernel_size=3,padding=1)
+        self.bn_fusion=nn.BatchNorm2d(128)
         self.output=nn.Conv2d(128,1,kernel_size=1)
     def forward(self,x):
         x=nn.functional.leaky_relu(self.bn1(self.conv1(x)),negative_slope=0.01)
-        x=nn.functional.leaky_relu(self.bn2(self.conv2(x)),negative_slope=0.01)
-        x=self.pool(nn.functional.leaky_relu(self.bn3(self.conv3(x)),negative_slope=0.01))
-        x=self.pool(nn.functional.leaky_relu(self.bn4(self.conv4(x)),negative_slope=0.01))
-        x=self.pool(nn.functional.leaky_relu(self.bn5(self.conv5(x)),negative_slope=0.01))
-        x=self.pool(nn.functional.leaky_relu(self.bn6(self.conv6(x)),negative_slope=0.01))
+        x=self.pool(nn.functional.leaky_relu(self.bn2(self.conv2(x)),negative_slope=0.01))
+        x3=nn.functional.leaky_relu(self.bn3(self.conv3(x)),negative_slope=0.01)
+        x4=self.pool(nn.functional.leaky_relu(self.bn4(self.conv4(x3)),negative_slope=0.01))
+        x5=self.pool(nn.functional.leaky_relu(self.bn5(self.conv5(x4)),negative_slope=0.01))
+        x6=self.pool(nn.functional.leaky_relu(self.bn6(self.conv6(x5)),negative_slope=0.01))
+        size=x6.shape[-2:]
+        skip3=nn.functional.adaptive_avg_pool2d(x3,size)
+        skip4=nn.functional.adaptive_avg_pool2d(x4,size)
+        skip5=nn.functional.adaptive_avg_pool2d(x5,size)
+        x=torch.cat([skip3,skip4,skip5,x6],dim=1)
+        x=nn.functional.leaky_relu(self.bn_fusion(self.fusion(x)))
         x=self.output(x)
-        return x.reshape(-1,64*48)
+        return x.reshape(x.shape[0],-1)
 
 
 def depth_to_image(depths,mid):
