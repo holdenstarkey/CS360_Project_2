@@ -9,6 +9,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 import torchvision
 import torchvision.transforms as transforms
+from torchvision.models import resnet18,ResNet18_Weights
 
 import random
 import cv2
@@ -18,54 +19,142 @@ print(device)
 class Net(nn.Module):
     def __init__(self):
         super(Net,self).__init__()
-        self.fcs=nn.ModuleList()
-        self.conv1=nn.Conv2d(5,16,5,padding=2)
-        self.bn1 = nn.BatchNorm2d(16)
-        self.pool=nn.MaxPool2d(2,2)
-        self.conv2=nn.Conv2d(16,32,5,padding=2)
-        self.bn2 = nn.BatchNorm2d(32)
-        self.conv3=nn.Conv2d(32,64,5,padding=2)
-        self.bn3 = nn.BatchNorm2d(64)
-        self.conv4=nn.Conv2d(64,128,5,padding=2)
-        self.bn4 = nn.BatchNorm2d(128)
-        self.conv5=nn.Conv2d(128,128,5,padding=2)
-        self.bn5 = nn.BatchNorm2d(128)
-        self.conv6=nn.Conv2d(128,128,5,padding=2)
-        self.bn6 = nn.BatchNorm2d(128)
-        self.fusion=nn.Conv2d(448,128,kernel_size=3,padding=1)
-        self.bn_fusion=nn.BatchNorm2d(128)
-        self.output=nn.Conv2d(128,1,kernel_size=1)
+        self.resnet=resnet18(weights=ResNet18_Weights.DEFAULT)
+        self.resnet.fc=nn.Identity()
+        self.resnet.avgpool=nn.Identity()
+        self.compression=nn.Conv2d(512,64,1)
+        self.cnn=nn.Sequential(
+            nn.Conv2d(3,10,5,padding=2,stride=2),
+            nn.GroupNorm(2,10),
+            nn.LeakyReLU(0.01),
+            nn.Conv2d(10,16,5,padding=2,stride=2),
+            nn.GroupNorm(4,16),
+            nn.LeakyReLU(0.01),
+            nn.Conv2d(16,32,5,padding=2,stride=2),
+            nn.GroupNorm(8,32),
+            nn.LeakyReLU(0.01),
+            nn.Conv2d(32,32,5,padding=2,stride=2),
+            nn.GroupNorm(8,32),
+            nn.LeakyReLU(0.01)
+        )
+        self.fusion=nn.Sequential(
+            nn.Conv2d(96,64,3,padding=1),
+            nn.GroupNorm(8,64),
+            nn.LeakyReLU(0.01),
+            nn.Conv2d(64,32,3,padding=1),
+            nn.GroupNorm(8,32),
+            nn.LeakyReLU(0.01),
+            nn.Conv2d(32,1,1)
+        )
     def forward(self,x):
-        x=nn.functional.leaky_relu(self.bn1(self.conv1(x)),negative_slope=0.01)
-        x=self.pool(nn.functional.leaky_relu(self.bn2(self.conv2(x)),negative_slope=0.01))
-        x3=nn.functional.leaky_relu(self.bn3(self.conv3(x)),negative_slope=0.01)
-        x4=self.pool(nn.functional.leaky_relu(self.bn4(self.conv4(x3)),negative_slope=0.01))
-        x5=self.pool(nn.functional.leaky_relu(self.bn5(self.conv5(x4)),negative_slope=0.01))
-        x6=self.pool(nn.functional.leaky_relu(self.bn6(self.conv6(x5)),negative_slope=0.01))
-        size=x6.shape[-2:]
-        skip3=nn.functional.adaptive_avg_pool2d(x3,size)
-        skip4=nn.functional.adaptive_avg_pool2d(x4,size)
-        skip5=nn.functional.adaptive_avg_pool2d(x5,size)
-        x=torch.cat([skip3,skip4,skip5,x6],dim=1)
-        x=nn.functional.leaky_relu(self.bn_fusion(self.fusion(x)))
-        x=self.output(x)
-        return x.reshape(x.shape[0],-1)
-def depth_loss(pred, target):
-    pred_mean = pred.mean(dim=-1, keepdim=True)
-    target_mean = target.mean(dim=-1, keepdim=True)
+        r=self.resnet
+        res=r.relu(r.bn1(r.conv1(x)))
+        res=r.maxpool(res)
+        res=r.layer1(res)
+        res=r.layer2(res)
+        res=r.layer3(res)
+        res=r.layer4(res)
+        res=self.compression(res)
+        cn=self.cnn(x)
+        res=nn.functional.interpolate(res,size=cn.shape[-2:],mode="bilinear",align_corners=False)
+        combined=torch.cat([res,cn],dim=1)
+        depth=self.fusion(combined)
+        return depth.flatten(1)
 
-    mean_loss = ((pred_mean - target_mean)**2).mean()
+def depth_loss(pred, target, mask):
+    batch = pred.shape[0]
 
-    pred_centered = pred - pred_mean
-    target_centered = target - target_mean
+    pred = pred.reshape(batch, 48, 64)
+    target = target.reshape(batch, 48, 64)
+    mask = mask.reshape(batch, 48, 64).bool()
 
-    spatial_loss = ((pred_centered - target_centered)**2).mean()
+    # Ground truth in logarithmic space
+    target = target.clamp_min(1e-6).log()
 
-    return mean_loss + 10 * spatial_loss
+    # Masked mean
+    def masked_mean(x, m):
+        return (
+            torch.where(m, x, 0).sum()
+            / m.sum().clamp_min(1)
+        )
+
+
+    error = pred - target
+    error = torch.where(mask, error, 0)
+
+    count = mask.sum(dim=(1, 2)).clamp_min(1)
+
+    mean_error = error.sum(dim=(1, 2)) / count
+    mean_squared = error.square().sum(dim=(1, 2)) / count
+
+    silog = (
+        mean_squared - 0.85 * mean_error.square()
+    ).mean()
+
+
+    dx = error[:, :, 1:] - error[:, :, :-1]
+    dy = error[:, 1:, :] - error[:, :-1, :]
+
+    mask_x = mask[:, :, 1:] & mask[:, :, :-1]
+    mask_y = mask[:, 1:, :] & mask[:, :-1, :]
+
+    gradient = (
+        masked_mean(dx.abs(), mask_x)
+        + masked_mean(dy.abs(), mask_y)
+    )
+
+
+    p = pred.flatten(1)
+    t = target.flatten(1)
+    m = mask.flatten(1)
+
+    n = p.shape[1]
+
+    i = torch.randint(n, (512,), device=p.device)
+    j = torch.randint(n, (512,), device=p.device)
+
+    true_difference = t[:, i] - t[:, j]
+    pred_difference = p[:, i] - p[:, j]
+
+    pair_mask = (
+        m[:, i] & m[:, j]
+        & (true_difference.abs() > 0.1)
+    )
+
+    ranking = masked_mean(
+        nn.functional.softplus(
+            -true_difference.sign() * pred_difference
+        ),
+        pair_mask
+    )
+
+    return silog + 0.5 * gradient + 0.1 * ranking
+def downsample_depth(depths):
+    depths = depths.astype(np.float32)
+    if depths.ndim==3 and depths.shape[-1]==1:
+        depths=depths.squeeze(-1)
+    valid = np.isfinite(depths) & (depths > 0)
+    h, w= depths.shape
+    shape = (h // 16, 16, w // 16, 16)
+
+    values = np.where(valid, depths, 0)
+
+    sums = values.reshape(shape).sum(axis=(1, 3))
+    counts = valid.reshape(shape).sum(axis=(1, 3))
+
+    averaged = sums / np.maximum(counts, 1)
+
+    mask = counts > 0
+
+    return averaged, mask
 net=Net().to(device)
+
+
+
 print("network initialized")
 criterion=depth_loss
-optimizer=optim.SGD(net.parameters(),lr=0.001,momentum=0.9)
+optimizer=optim.AdamW([{'params':net.resnet.parameters(),"lr":0.00001},{"params":net.cnn.parameters(),"lr":.0005},{"params":net.compression.parameters(),"lr":.0005},{"params":net.fusion.parameters(),"lr":.0005}],weight_decay=0.0001)
+transform = transforms.Compose([transforms.ToPILImage(),transforms.ColorJitter(brightness=0.4,contrast=0.5,saturation=0.3,hue=0.05),transforms.ToTensor(),transforms.Normalize(mean=[0.485,0.456,0.406],std=[0.229,0.224,0.225])])
 print('loading files')
 filenames=pd.read_csv("allfiles.csv",header=None)
 print("starting training")
@@ -80,23 +169,17 @@ for epoch in range(2):
         
         image = cv2.imread(i)
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        transform = transforms.Compose([transforms.ToTensor()])
-        inputs = transform(image)
-        _, h, w = inputs.shape
-
-        yy, xx = torch.meshgrid(torch.linspace(-1, 1, h),torch.linspace(-1, 1, w),indexing="ij")
-
-        inputs = torch.cat([inputs, xx.unsqueeze(0), yy.unsqueeze(0)],dim=0)
-
+        inputs=transform(image)
         j=i[:-4]+"_depth.npy"
         depths=np.load(j)
-        labelsnp=depths.reshape(depths.shape[0]//16,16,depths.shape[1]//16,16).mean(axis=(1,3))
-        labels=torch.from_numpy(labelsnp.reshape(1,-1))
+        labelsnp,mask=downsample_depth(depths)
+
+        labels=torch.from_numpy(labelsnp.reshape(1,-1)).float().to(device)
+        mask=torch.from_numpy(mask.reshape(1,-1)).bool().to(device)
         inputs=inputs.to(device)
-        labels=labels.float().to(device)
         optimizer.zero_grad()
         outputs = net(inputs.unsqueeze(0))
-        loss = criterion(outputs, labels)
+        loss = criterion(outputs, labels,mask)
         loss.backward()
         optimizer.step()
         running_loss += loss.item()
@@ -109,7 +192,7 @@ for epoch in range(2):
         k+=1
     
     if epoch==0:
-        torch.save(net.state_dict(), "e1firstdraft.pt")
+        torch.save(net.state_dict(), "e1fifthdraft.pt")
 print('Finished Training')
-torch.save(net.state_dict(), "firstdraft.pt")
+torch.save(net.state_dict(), "fifthdraft.pt")
 print("Saved")
